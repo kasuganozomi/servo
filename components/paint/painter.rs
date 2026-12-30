@@ -330,6 +330,14 @@ impl Painter {
             dynamic_properties_updated,
             scroll_offset_updates,
         );
+
+        // Drive hardware-vsync RefreshDriver observers (`TickAnimation`) on every VBlank even when
+        // no new WebRender display list arrived yet — prevents rAF and video overlays from stalling
+        // behind ScriptThread's 30 ms fallback timer while incurring zero redundant GPU blits.
+        if self.needs_repaint.get().is_empty() && self.refresh_driver.has_ready_observers() {
+            let refresh_driver = self.refresh_driver.clone();
+            refresh_driver.notify_will_paint(self);
+        }
     }
 
     #[track_caller]
@@ -1436,7 +1444,9 @@ impl Painter {
         webview_id: WebViewId,
         event: InputEventAndId,
     ) -> bool {
-        self.webview_renderers
+        let is_wheel = matches!(event.event, InputEvent::Wheel(_));
+        let forwarded = self
+            .webview_renderers
             .get_mut(&webview_id)
             .is_some_and(|webview_renderer| {
                 match &event.event {
@@ -1456,7 +1466,13 @@ impl Painter {
                 }
 
                 webview_renderer.notify_input_event(&self.webrender_api, &self.needs_repaint, event)
-            })
+            });
+        // Flush optimistic Frame-0 APZ wheel scroll straight into WebRender without waiting for
+        // a script round-trip or a second `spin_event_loop()` tick!
+        if is_wheel {
+            self.perform_updates();
+        }
+        forwarded
     }
 
     pub(crate) fn notify_scroll_event(

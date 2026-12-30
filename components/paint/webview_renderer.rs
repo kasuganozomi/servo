@@ -100,10 +100,13 @@ pub(crate) struct WebViewRenderer {
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
     pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
-    /// A map of pending wheel events. These are events that have been sent to script,
-    /// but are waiting for processing. When they are handled by script, they may trigger
-    /// scroll events depending on whether `preventDefault()` was called on the event.
-    pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
+    /// A map of pending wheel events. Each entry stores `(wheel_event, applied_optimistically)` so
+    /// compositor APZ can scroll immediately on Frame 0 and roll back only if script calls
+    /// `preventDefault()` (e.g. map/canvas zoom).
+    pending_wheel_events: FxHashMap<InputEventId, (WheelEvent, bool)>,
+    /// Deadline until which wheel events wait synchronously for script before scrolling, set only
+    /// when the page actively calls `preventDefault()` on a wheel event.
+    wheel_default_prevented_until: Option<std::time::Instant>,
     /// Touch input state machine
     touch_handler: TouchHandler,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
@@ -160,6 +163,7 @@ impl WebViewRenderer {
             touch_handler: TouchHandler::new(webview_id),
             pending_scroll_zoom_events: Default::default(),
             pending_wheel_events: Default::default(),
+            wheel_default_prevented_until: None,
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
@@ -488,8 +492,18 @@ impl WebViewRenderer {
         }
 
         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
+            let can_optimistic = self
+                .wheel_default_prevented_until
+                .is_none_or(|until| std::time::Instant::now() >= until);
+            if can_optimistic {
+                let scroll_delta = DeviceVector2D::new(
+                    -wheel_event.delta.x as f32,
+                    -wheel_event.delta.y as f32,
+                );
+                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            }
             self.pending_wheel_events
-                .insert(event_and_id.id, wheel_event);
+                .insert(event_and_id.id, (wheel_event, can_optimistic));
         }
 
         self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
@@ -1199,13 +1213,23 @@ impl WebViewRenderer {
                 );
         }
 
-        if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
-            !result.contains(InputEventResult::DefaultPrevented)
-        {
-            // A scroll delta for a wheel event is the inverse of the wheel delta.
-            let scroll_delta =
-                DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+        if let Some((wheel_event, applied_optimistically)) = self.pending_wheel_events.remove(&id) {
+            if result.contains(InputEventResult::DefaultPrevented) {
+                self.wheel_default_prevented_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+                if applied_optimistically {
+                    let undo_delta = DeviceVector2D::new(
+                        wheel_event.delta.x as f32,
+                        wheel_event.delta.y as f32,
+                    );
+                    self.notify_scroll_event(Scroll::Delta(undo_delta.into()), wheel_event.point);
+                }
+            } else if !applied_optimistically {
+                // A scroll delta for a wheel event is the inverse of the wheel delta.
+                let scroll_delta =
+                    DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
+                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            }
         }
     }
 
