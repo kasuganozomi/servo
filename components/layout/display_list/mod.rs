@@ -147,6 +147,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// The background color used for the shell.
     shell_background_color: AbsoluteColor,
 
+    /// W3C default opaque canvas background for top-level documents (`None` for iframes).
+    default_canvas_color: Option<AbsoluteColor>,
+
     /// Whether or not the `WebView` this display list is being rendered for has system focus
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
@@ -206,6 +209,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        default_canvas_color: Option<AbsoluteColor>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -250,6 +254,7 @@ impl DisplayListBuilder<'_> {
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
+            default_canvas_color,
             frame_focused,
             glyph_buffer: Vec::new(),
         };
@@ -1077,12 +1082,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             }
         };
 
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
-
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
         //
@@ -1095,8 +1094,26 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
 
-        let background_color =
-            source_style.resolve_color(&source_style.get_background().background_color);
+        let source_is_transparent = source_style.background_is_transparent();
+        let author_bg = source_style.resolve_color(&source_style.get_background().background_color);
+        // W3C CSS Backgrounds 3 §2.11.2: top-level documents paint their resolved `Canvas`
+        // background (`#FFFFFF` for `color-scheme: normal`/`light`, dark ONLY when the page
+        // declares dark `color-scheme`) underneath transparent or semi-transparent root/body
+        // backgrounds so the dark browser shell never leaks into light-only websites.
+        if let Some(canvas_bg) = self.default_canvas_color {
+            if source_is_transparent || author_bg.alpha < 1.0 {
+                let common = self.common_properties(state, painting_area, &source_style);
+                self.wr().push_rect(&common, painting_area, rgba(canvas_bg));
+            }
+        }
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if source_is_transparent {
+            return;
+        }
+
+        let background_color = author_bg;
         if background_color.alpha > 0.0 {
             let common = self.common_properties(state, painting_area, &source_style);
             let color = rgba(background_color);

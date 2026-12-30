@@ -30,7 +30,7 @@ use style::values::computed::image::Image as ComputedImage;
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
 use url::Url;
-use web_atoms::local_name;
+use web_atoms::{LocalName, local_name, ns};
 use webrender_api::ImageKey;
 
 use crate::SharedStyle;
@@ -159,6 +159,8 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        view_box_ratio: Option<f32>,
+        preserve_aspect_ratio: bool,
     },
     Audio,
 }
@@ -319,10 +321,24 @@ impl ReplacedContents {
             _ => unreachable!("SVG element can't contain a raster image."),
         });
 
+        let preserve_aspect_ratio = if let Some(el) = node.as_element() {
+            let par = el
+                .attribute_as_str(&ns!(), &LocalName::from("preserveAspectRatio"))
+                .or_else(|| el.attribute_as_str(&ns!(), &LocalName::from("preserveaspectratio")));
+            !par.is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("none"))
+            })
+        } else {
+            true
+        };
+
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                view_box_ratio: svg_data.view_box_ratio,
+                preserve_aspect_ratio,
             },
             natural_size,
         )
@@ -635,6 +651,8 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                view_box_ratio,
+                preserve_aspect_ratio,
             } => {
                 let Some(vector_image) = vector_image else {
                     return vec![];
@@ -654,7 +672,33 @@ impl ReplacedContents {
                             .map_or(MAX_AU, Au::from_px),
                     )
                     .into();
-                };
+                } else if *preserve_aspect_ratio
+                    && let Some(vb_ratio) = *view_box_ratio
+                    && vb_ratio.is_finite()
+                    && vb_ratio > 0.0
+                {
+                    // W3C SVG 2 §8.2 default `preserveAspectRatio="xMidYMid meet"`:
+                    // prevent non-uniform resvg stretching when CSS sizes an `<svg>` box to a
+                    // different aspect ratio than its `viewBox` (e.g., 12x24 box on 24x24 icon).
+                    let rw = rect.width().to_f32_px();
+                    let rh = rect.height().to_f32_px();
+                    if rw > 0.0 && rh > 0.0 {
+                        let box_ratio = rw / rh;
+                        if (box_ratio - vb_ratio).abs() > 0.01 * vb_ratio {
+                            let (fit_w, fit_h) = if box_ratio > vb_ratio {
+                                (rh * vb_ratio, rh)
+                            } else {
+                                (rw, rw / vb_ratio)
+                            };
+                            let ox = rect.origin.x + Au::from_f32_px((rw - fit_w) * 0.5);
+                            let oy = rect.origin.y + Au::from_f32_px((rh - fit_h) * 0.5);
+                            rect = PhysicalRect::new(
+                                PhysicalPoint::new(ox, oy),
+                                PhysicalSize::new(Au::from_f32_px(fit_w), Au::from_f32_px(fit_h)),
+                            );
+                        }
+                    }
+                }
 
                 let scale = layout_context.style_context.device_pixel_ratio();
                 let raster_size = Size2D::new(
