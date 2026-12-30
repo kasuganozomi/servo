@@ -126,7 +126,13 @@ impl DiskCache {
                 return (None, MemoryCacheLifecycle::empty());
             };
 
-            let _ = db.execute("PRAGMA journal_mode = WAL;", ());
+            let _ = db.execute_batch(
+                "PRAGMA journal_mode = WAL;\
+                 PRAGMA synchronous = NORMAL;\
+                 PRAGMA temp_store = MEMORY;\
+                 PRAGMA cache_size = -16384;\
+                 PRAGMA mmap_size = 67108864;",
+            );
             let query = Table::create()
                 .table(DiskCacheTable::Table)
                 .if_not_exists()
@@ -191,59 +197,24 @@ impl DiskCache {
         }
     }
 
-    /// Restores a cache entry from the disk if it exists.
-    /// Deletes the entry from the disk cache
+    /// Restores a cache entry from the disk if it exists without deleting it so entries persist
+    /// across browser restarts.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn get(&self, key: CacheKey) -> Option<Arc<TokioRwLock<Vec<CachedResource>>>> {
         let bytes = {
-            // we lock the metadata before we update the sqlite database so that
-            // the database and metadata are consistent when this lock is released.
-            let mut inner = self.inner.lock().await;
-            let (bytes, new_size) = {
-                let _span = profile_traits::trace_span!("query disk cache").entered();
-                let (query, query_values) = Query::select()
-                    .columns([DiskCacheTable::Data])
-                    .from(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
-                    .build_rusqlite(SqliteQueryBuilder);
-                let (delete, delete_values) = Query::delete()
-                    .from_table(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
-                    .build_rusqlite(SqliteQueryBuilder);
+            let inner = self.inner.lock().await;
+            let _span = profile_traits::trace_span!("query disk cache").entered();
+            let (query, query_values) = Query::select()
+                .columns([DiskCacheTable::Data])
+                .from(DiskCacheTable::Table)
+                .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
+                .build_rusqlite(SqliteQueryBuilder);
 
-                let mut st = inner.db.prepare(query.as_str()).ok()?;
-                let data: Vec<u8> = st
-                    .query_one(&*query_values.as_params(), |row| Ok(row.get_unwrap("data")))
-                    .ok()?;
-
-                if inner
-                    .db
-                    .execute(delete.as_str(), &*delete_values.as_params())
-                    .is_err()
-                {
-                    error!("Could not delete cached data from disk");
-                    return None;
-                }
-
-                (data, self.get_disk_cache_total_size(&inner.db))
-            };
-
-            {
-                // update the metadata
-                let entry_index = inner
-                    .entries
-                    .iter()
-                    .position(|metadata| metadata.key == key);
-                if let Some(entry_index) = entry_index {
-                    inner.entries.remove(entry_index);
-                }
-                if let Some(new_size) = new_size {
-                    inner.size = new_size;
-                } else {
-                    error!("Could not get disk cache size");
-                }
-            }
-            bytes
+            let mut st = inner.db.prepare(query.as_str()).ok()?;
+            let data: Vec<u8> = st
+                .query_one(&*query_values.as_params(), |row| Ok(row.get_unwrap("data")))
+                .ok()?;
+            data
         };
         let _span = profile_traits::trace_span!("deserialize cache request").entered();
         let Ok(value) = postcard::from_bytes(&bytes) else {
@@ -255,17 +226,23 @@ impl DiskCache {
         Some(deserialized_vec_cached_response)
     }
 
-    /// Stores a [`CacheEntry`]` to disk.
+    /// Stores a [`CacheEntry`] to disk.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
-        let entry = entry.read().await;
-        let data_to_serialize: Vec<&CachedResource> = entry
-            .iter()
-            .filter(|cached_resource| cached_resource.is_done())
-            .collect();
-        let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
-            error!("Could not deserialize value");
-            return;
+        let data = {
+            let entry = entry.read().await;
+            let data_to_serialize: Vec<&CachedResource> = entry
+                .iter()
+                .filter(|cached_resource| cached_resource.is_done())
+                .collect();
+            if data_to_serialize.is_empty() {
+                return;
+            }
+            let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
+                error!("Could not serialize cached resource");
+                return;
+            };
+            data
         };
 
         {
@@ -288,7 +265,6 @@ impl DiskCache {
                     OnConflict::column(DiskCacheTable::Key)
                         .update_columns([
                             DiskCacheTable::Data,
-                            DiskCacheTable::Data,
                             DiskCacheTable::Size,
                             DiskCacheTable::InsertionTimestamp,
                         ])
@@ -304,28 +280,41 @@ impl DiskCache {
 
             if let Err(e) = inner.db.execute(query.as_str(), &*params.as_params()) {
                 error!("Could not insert cache data. Error {}", e);
+                return;
+            }
+            if let Some(pos) = inner.entries.iter().position(|m| m.key == key) {
+                if let Some(old) = inner.entries.remove(pos) {
+                    inner.size = inner.size.saturating_sub(old.size);
+                }
             }
             inner.entries.push_back(DiskCacheMetadata {
                 key,
                 size: data_size,
             });
-            if let Some(new_cache_size) = self.get_disk_cache_total_size(&inner.db) {
-                inner.size = new_cache_size;
-            }
+            inner.size = inner.size.saturating_add(data_size);
         }
         self.delete_until_cache_size().await;
     }
 
-    /// Deletes data from the cache until the size is <= max_size
+    /// Deletes oldest data from the cache (FIFO/LRU from front) until the size is <= max_size.
     #[servo_tracing::instrument(skip(self))]
     async fn delete_until_cache_size(&self) {
         let mut inner = self.inner.lock().await;
+        if self.max_size >= inner.size {
+            return;
+        }
         let mut keys_to_delete = vec![];
         while self.max_size < inner.size {
-            if let Some(metadata) = inner.entries.pop_back() {
+            if let Some(metadata) = inner.entries.pop_front() {
+                inner.size = inner.size.saturating_sub(metadata.size);
                 keys_to_delete.push(metadata.key);
-                inner.size -= metadata.size;
+            } else {
+                inner.size = 0;
+                break;
             }
+        }
+        if keys_to_delete.is_empty() {
+            return;
         }
 
         let keys_ref = keys_to_delete.iter().map(|key| key.as_ref());
@@ -340,28 +329,6 @@ impl DiskCache {
             .is_err()
         {
             error!("Could not delete old disk cache entries");
-        }
-    }
-
-    /// Queries the current disk cache size from the sql database.
-    #[servo_tracing::instrument(skip(self))]
-    fn get_disk_cache_total_size(&self, conn: &rusqlite::Connection) -> Option<usize> {
-        let (size, size_values) = Query::select()
-            .expr(Expr::col(DiskCacheTable::Size).sum())
-            .from(DiskCacheTable::Table)
-            .build_rusqlite(SqliteQueryBuilder);
-        let Ok(mut st) = conn.prepare(size.as_str()) else {
-            return None;
-        };
-
-        // According to the sqlite documentation we will return NULL on an empty table.
-        let query_result =
-            st.query_one(&*size_values.as_params(), |row| Ok(row.get(0).unwrap_or(0)));
-        if let Err(query_result) = query_result {
-            error!("Could nto get new sum size {}", query_result);
-            None
-        } else {
-            query_result.ok()
         }
     }
 

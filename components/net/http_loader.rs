@@ -97,6 +97,7 @@ use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::FetchParams;
 use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
+use crate::h3_transport::H3ClientPool;
 use crate::hsts::HstsList;
 use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
@@ -130,6 +131,7 @@ pub struct HttpState {
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     pub client: ServoClient,
+    pub h3_pool: StdArc<H3ClientPool>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 }
@@ -507,7 +509,7 @@ impl BodySink {
 }
 
 fn request_body_stream_closed_error(action: &str) -> NetworkError {
-    NetworkError::Crash(format!(
+    NetworkError::ResourceLoadError(format!(
         "Request body stream has already been closed while trying to {action}."
     ))
 }
@@ -565,6 +567,7 @@ async fn obtain_response(
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
 
+    let mut h3_eligible_body: Option<Option<Bytes>> = None;
     let request = if let Some(chunk_requester) = body_sender {
         let (sink, stream) = if source_is_null {
             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
@@ -574,12 +577,6 @@ async fn obtain_response(
             let (sender, receiver) = channel(1);
             (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
         } else {
-            // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
-            // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
-            //
-            // However since this doesn't appear documented, and we're using an ancient version,
-            // for now we buffer manually to ensure we don't stream requests
-            // to servers that might not know how to handle them.
             let (sender, receiver) = unbounded_channel();
             (BodySink::Buffered(sender), BodyStream::Buffered(receiver))
         };
@@ -612,16 +609,19 @@ async fn obtain_response(
                         None => warn!("Failed to read all chunks from request body."),
                     }
                 }
-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+                let bytes: Bytes = body.into();
+                h3_eligible_body = Some(Some(bytes.clone()));
+                Full::new(bytes).map_err(|_| unreachable!()).boxed()
             },
         };
         HyperRequest::builder()
-            .method(method)
+            .method(method.clone())
             .uri(encoded_url)
             .body(body)
     } else {
+        h3_eligible_body = Some(None);
         HyperRequest::builder()
-            .method(method)
+            .method(method.clone())
             .uri(encoded_url)
             .body(
                 http_body_util::Empty::new()
@@ -678,9 +678,28 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
+    // Try pooled multiplexed HTTP/3 (QUIC/UDP + BBR + 0-RTT) first when this origin has advertised
+    // RFC 7838 `Alt-Svc: h3`. Falls back transparently to HTTP/2 on any UDP/QUIC failure.
+    if let Some(h3_body) = h3_eligible_body {
+        if let Some(h3_res) = context
+            .state
+            .h3_pool
+            .try_request(url, method, headers, h3_body)
+            .await
+        {
+            return Ok((Decoder::detect(h3_res, is_secure_scheme), None));
+        }
+    }
+
+    let h3_pool = context.state.h3_pool.clone();
+    let h3_host = host.clone();
+    let h3_port = url.port().unwrap_or(443);
     let client_future = client
         .request(request)
         .and_then(move |res| {
+            if is_secure_scheme {
+                h3_pool.record_alt_svc(&h3_host, h3_port, res.headers());
+            }
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
             let msg = if let Some(request_id) = request_id {
@@ -1696,6 +1715,9 @@ async fn http_network_or_cache_fetch(
                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                     //             "Storing Responses in Caches" chapter of HTTP Caching.
                     cache_guard.insert(http_request, forward_response);
+                    if matches!(*forward_response.body.lock(), ResponseBody::Done(_)) {
+                        context.state.http_cache.persist_to_disk(request_key.clone());
+                    }
                 }
             }
             false
@@ -2215,7 +2237,11 @@ async fn http_network_fetch(
     // The receiver will receive true if there has been an error streaming the request body.
     let (fetch_terminated_sender, mut fetch_terminated_receiver) = unbounded_channel();
 
-    let body = request.body.as_ref().map(|body| body.clone_stream());
+    let body = if matches!(request.method, Method::GET | Method::HEAD) {
+        None
+    } else {
+        request.body.as_ref().map(|body| body.clone_stream())
+    };
 
     if body.is_none() {
         // There cannot be an error streaming a non-existent body.
@@ -2414,6 +2440,9 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let persist_state = context.state.clone();
+    let persist_key = CacheKey::new(request);
+    let persist_eligible = request.method == Method::GET && request.cache_mode != CacheMode::NoStore;
 
     spawn_task(
         response_stream
@@ -2456,6 +2485,10 @@ async fn http_network_fetch(
                     None
                 };
                 *body = ResponseBody::Done(completed_body);
+                drop(body);
+                if persist_eligible {
+                    persist_state.http_cache.persist_to_disk(persist_key);
+                }
                 #[cfg(feature = "devtools")]
                 send_response_values_to_devtools(
                     Some(headers),

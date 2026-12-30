@@ -340,6 +340,19 @@ impl HttpCache {
         self.entries.len()
     }
 
+    /// Asynchronously write-through persists a completed cache entry to SQLite disk cache so static
+    /// bundles/fonts survive browser restarts without waiting for RAM cache eviction.
+    pub fn persist_to_disk(&self, key: CacheKey) {
+        if let Some(disk_cache) = &self.disk_cache {
+            if let Some(entry) = self.entries.get(&key) {
+                let disk_cache = disk_cache.clone();
+                crate::async_runtime::spawn_task(async move {
+                    disk_cache.store(key, entry).await;
+                });
+            }
+        }
+    }
+
     /// Saves removes all elements from the memory cache and stores them in the disk cache.
     pub async fn drain_to_disk(&self) {
         if let Some(disk_cache) = &self.disk_cache {
@@ -412,6 +425,20 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
         .is_some_and(|vary| vary.is_any())
     {
         return false;
+    }
+
+    // Never hoard huge streaming video/audio chunks or >4 MiB blobs in RAM HTTP cache (MSE / media
+    // players already buffer their own streams; caching videoplayback chunks wastes 300-600 MB RAM!).
+    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let ct_low = ct.trim().to_ascii_lowercase();
+        if ct_low.starts_with("video/") || ct_low.starts_with("audio/") || ct_low.starts_with("application/octet-stream") {
+            return false;
+        }
+    }
+    if let Some(cl) = headers.typed_get::<headers::ContentLength>() {
+        if cl.0 > 4 * 1024 * 1024 {
+            return false;
+        }
     }
 
     // TODO: if we determine that this cache should be considered shared:

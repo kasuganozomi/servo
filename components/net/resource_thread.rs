@@ -62,6 +62,7 @@ use crate::fetch::methods::{
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
+use crate::h3_transport::H3ClientPool;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
@@ -211,6 +212,11 @@ fn create_http_states(
         .unwrap_or_else(|| CookieStorage::new(150));
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let pub_tls = create_tls_config(
+        ca_certificates.clone(),
+        ignore_certificate_errors,
+        override_manager.clone(),
+    );
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -218,16 +224,18 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        client: create_http_client(pub_tls.clone()),
+        h3_pool: Arc::new(H3ClientPool::new(pub_tls, config_dir)),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let priv_tls = create_tls_config(
+        ca_certificates,
+        ignore_certificate_errors,
+        override_manager.clone(),
+    );
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
@@ -235,11 +243,8 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        client: create_http_client(priv_tls.clone()),
+        h3_pool: Arc::new(H3ClientPool::new(priv_tls, None)),
         override_manager,
         embedder_proxy,
     };
@@ -862,8 +867,11 @@ impl CoreResourceManager {
 
                     let timing = ResourceFetchTiming::new(request.timing_type()).into();
                     let mut fetch_params = FetchParams::new(request, timing);
-                    let mut request_body_stream_closer =
-                        AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
+                    let mut request_body_stream_closer = AutoRequestBodyStreamCloser::new(
+                        (fetch_params.request.mode != net_traits::request::RequestMode::Navigate)
+                            .then_some(fetch_params.request.body.as_ref())
+                            .flatten(),
+                    );
                     let response = http_redirect_fetch(
                         &mut fetch_params,
                         response,

@@ -201,11 +201,15 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // task destination is taskDestination,
     // and cross-origin isolated capability is crossOriginIsolatedCapability.
     let mut fetch_params = FetchParams::new(request, timing_info);
-    // Each net side fetch invocation owns closing its local deserialized request-body sender state
-    // once this function returns, even if navigation redirect replay later starts a new fetch with
-    // a fresh "RequestBody" copy.
-    let mut request_body_stream_closer =
-        AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
+    // Non-navigation fetches own closing their local request-body sender state once this fetch
+    // reaches a terminal response. In single-process embedders, navigation requests share the
+    // `RequestBody` handle with `InProgressLoad` / session history across manual redirects and
+    // reloads, so `script` owns dropping `load_data.data` instead of mutating the shared `Arc`.
+    let mut request_body_stream_closer = AutoRequestBodyStreamCloser::new(
+        (fetch_params.request.mode != RequestMode::Navigate)
+            .then_some(fetch_params.request.body.as_ref())
+            .flatten(),
+    );
     let request = &mut fetch_params.request;
 
     // Step 4. Populate request from client given request.
@@ -550,11 +554,9 @@ pub async fn main_fetch(
     let current_url = request.current_url();
     let current_scheme = current_url.scheme();
 
-    // Intercept the request and maybe override the response.
-    context
-        .request_interceptor
-        .lock()
-        .await
+    // Intercept the request and maybe override the response (NEVER hold the global mutex across `.await`!).
+    let interceptor = context.request_interceptor.lock().await.clone();
+    interceptor
         .intercept_request(request, &mut response, &fetch_params.timing_info)
         .await;
 

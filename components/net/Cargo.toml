@@ -40,6 +40,8 @@ fonts = { workspace = true }
 futures = { workspace = true }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 headers = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -64,6 +66,7 @@ pixels = { workspace = true }
 profile_traits = { workspace = true }
 postcard = { workspace = true }
 quick_cache = { workspace = true }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = { workspace = true }
 regex = { workspace = true }
 resvg = { workspace = true }
@@ -86,7 +89,7 @@ sha2 = { workspace = true }
 smallvec = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["codec", "io"] }

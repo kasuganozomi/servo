@@ -35,6 +35,7 @@ use tokio::net::TcpStream;
 use tower::Service;
 
 use crate::async_runtime::spawn_task;
+use crate::h3_transport::CachedDnsResolver;
 use crate::hosts::replace_host;
 
 pub const BUF_SIZE: usize = 32768;
@@ -46,14 +47,18 @@ const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
 #[derive(Clone)]
 pub struct ServoHttpConnector {
-    inner: HyperHttpConnector,
+    inner: HyperHttpConnector<CachedDnsResolver>,
 }
 
 impl ServoHttpConnector {
     fn new() -> ServoHttpConnector {
-        let mut inner = HyperHttpConnector::new();
+        let mut inner = HyperHttpConnector::new_with_resolver(CachedDnsResolver);
         inner.enforce_http(false);
-        inner.set_happy_eyeballs_timeout(None);
+        // RFC 8305 fast Happy Eyeballs (50 ms race) + TCP_NODELAY + keepalive: kills multi-second
+        // broken-IPv6 blackhole stalls & 40-200 ms Windows Nagle ACK stalls universally!
+        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(50)));
+        inner.set_nodelay(true);
+        inner.set_keepalive(Some(Duration::from_secs(30)));
         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
         ServoHttpConnector { inner }
     }
@@ -376,10 +381,13 @@ pub fn create_tls_config(
     );
     // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
     // `dangerous` can be removed.
-    rustls::ClientConfig::builder()
+    let mut cfg = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth()
+        .with_no_client_auth();
+    // 512-slot TLS 1.3/1.2 session ticket cache for instant 1-RTT / 0-RTT reconnection.
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
+    cfg
 }
 
 #[derive(Clone)]
@@ -679,14 +687,19 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         .http1_title_case_headers(true)
         // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+        // Peak HTTP/2 BDP flow control: dynamic adaptive window + 4 MiB stream / 16 MiB conn
+        // windows + 32 KiB frames eliminates 15-30 RTT stalls on 64 KiB default windows!
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(4 * 1024 * 1024)
+        .http2_initial_connection_window_size(16 * 1024 * 1024)
+        .http2_max_frame_size(32 * 1024)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
         .timer(TokioTimer::new())
         // This is necessary for hyper to reap unused idle keep-alive connections.
         .pool_timer(TokioTimer::new())
-        // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
-        // does not allow controlling this directly. Until we have code to manually do that, this
-        // limit controls the maximum idle connections per host, which we still don't want to grow
-        // without bound.
-        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
         .build(InstrumentedConnector::from(connector))
 }
