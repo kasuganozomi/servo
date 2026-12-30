@@ -3335,6 +3335,24 @@ impl Window {
         ))
     }
 
+    /// Reads an already-computed Stylo resolved CSS property with ZERO layout reflow (safe to
+    /// invoke during post-layout `<svg>` serialization without re-entering layout!).
+    pub(crate) fn query_cached_resolved_style(
+        &self,
+        element: TrustedNodeAddress,
+        property: PropertyId,
+    ) -> String {
+        let document = self.Document();
+        let animations = document.animation_manager().sets();
+        self.layout.borrow().query_resolved_style(
+            element,
+            None,
+            property,
+            animations,
+            document.current_animation_timeline_value(),
+        )
+    }
+
     pub(crate) fn accesskit_node_query(
         &self,
         cx: &mut JSContext,

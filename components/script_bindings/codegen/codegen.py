@@ -2700,6 +2700,10 @@ class CGDOMJSClass(CGThing):
             "slots": slots,
             "traceHook": f"{TRACE_HOOK_NAME}::<D>",
         }
+        if self.descriptor.interface.identifier.name == "HTMLAllCollection":
+            # WHATWG HTML §2.6.2 [[IsHTMLDDA]]: typeof === "undefined", Boolean === false,
+            # `== null`/`== undefined` true, yet `=== undefined` MUST be false!
+            args["flags"] = "js::jsapi::JSCLASS_EMULATES_UNDEFINED | JSCLASS_FOREGROUND_FINALIZE"
         if self.descriptor.isGlobal():
             assert not self.descriptor.weakReferenceable
             args["flags"] = "JSCLASS_IS_GLOBAL | JSCLASS_DOM_GLOBAL | JSCLASS_FOREGROUND_FINALIZE"

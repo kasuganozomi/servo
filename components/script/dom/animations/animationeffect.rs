@@ -90,6 +90,25 @@ impl AnimationEffect {
         &self.window
     }
 
+    /// Populates specified timing directly from a live Stylo CSS `@keyframes` animation
+    /// (in milliseconds per W3C Web Animations Level 1) so `effect.getTiming()` reflects real CSS timing.
+    pub(crate) fn set_css_timing(
+        &self,
+        delay_ms: f64,
+        duration_ms: f64,
+        iterations: f64,
+        fill_mode: FillMode,
+        playback_direction: PlaybackDirection,
+    ) {
+        let mut p = self.specified_timing_properties.borrow_mut();
+        p.start_delay = Finite::new(delay_ms).unwrap_or_default();
+        p.end_delay = Finite::new(0.0).unwrap_or_default();
+        p.iteration_duration = IterationDurationOrAuto::Duration(duration_ms.max(0.0));
+        p.iteration_count = iterations;
+        p.fill_mode = fill_mode;
+        p.playback_direction = playback_direction;
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
     pub(crate) fn update_the_timing_properties(
         &self,
@@ -260,6 +279,17 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             specified_timing_properties.fill_mode
         };
 
+        let iterations = specified_timing_properties.iteration_count;
+        let active_duration = if iterations == 0.0 || computed_duration == 0.0 {
+            0.0
+        } else {
+            computed_duration * iterations
+        };
+        let end_time = (*specified_timing_properties.start_delay
+            + active_duration
+            + *specified_timing_properties.end_delay)
+            .max(0.0);
+
         ComputedEffectTiming {
             parent: EffectTiming {
                 delay: specified_timing_properties.start_delay,
@@ -272,11 +302,10 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 endDelay: specified_timing_properties.end_delay,
                 fill: computed_fill_mode,
                 iterationStart: specified_timing_properties.iteration_start,
-                iterations: specified_timing_properties.iteration_count,
+                iterations,
             },
-            // FIXME: These are just placeholder values
-            endTime: None,
-            activeDuration: None,
+            endTime: Some(end_time),
+            activeDuration: Some(active_duration),
             localTime: None,
             progress: None,
             currentIteration: None,

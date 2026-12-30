@@ -191,6 +191,9 @@ impl TransmitBodyConnectHandler {
     /// Take the IPC sender sent by `net`, so we can send body chunks with it.
     /// Also the entry point to <https://fetch.spec.whatwg.org/#concept-request-transmit-body>
     fn start_reading(&mut self, sender: IpcSender<BodyChunkResponse>) {
+        // Reset `done` for in-memory payloads so auth retries / 307 redirects / reloads cleanly
+        // re-transmit the body instead of emitting 0 bytes.
+        self.reset_in_memory_done();
         self.bytes_sender = Some(sender);
 
         // If we're using an actual ReadableStream, acquire a reader for it.

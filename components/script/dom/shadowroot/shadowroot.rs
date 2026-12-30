@@ -451,6 +451,29 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         self.mode
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<crate::dom::animation::Animation>> {
+        let mut out = Vec::new();
+        let sets_arc = self.document.animation_manager().sets();
+        let sets = sets_arc.sets.read();
+        let window = self.document.window();
+        for node in self.upcast::<Node>().traverse_preorder(crate::dom::iterators::ShadowIncluding::No) {
+            let key = style::animation::AnimationSetKey::new_for_non_pseudo(node.to_opaque());
+            if let Some(elem_set) = sets.get(&key) {
+                crate::dom::animation::Animation::collect_element_set_animations(
+                    cx,
+                    window,
+                    &self.document,
+                    &key,
+                    elem_set,
+                    node.downcast::<Element>(),
+                    &mut out,
+                );
+            }
+        }
+        out
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-delegates-focus>
     fn DelegatesFocus(&self) -> bool {
         self.delegates_focus.get()

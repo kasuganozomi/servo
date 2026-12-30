@@ -58,7 +58,7 @@ use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMe
 use crate::dom::bindings::codegen::Bindings::URLBinding::URLMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
-    MediaStreamOrBlob, VideoTrackOrAudioTrackOrTextTrack,
+    BlobOrMediaSource, MediaStreamOrMediaSourceOrBlob, VideoTrackOrAudioTrackOrTextTrack,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -86,6 +86,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
 use crate::dom::medialist::MediaList;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
@@ -106,7 +107,7 @@ use crate::dom::videotrack::VideoTrack;
 use crate::dom::videotracklist::VideoTrackList;
 use crate::dom::{RootedPromise, TracedPromise, referrer_policy_for_element};
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
-use crate::event_loop::script_thread::ScriptThread;
+use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
@@ -128,14 +129,18 @@ const SEEK_POSITION_THRESHOLD: f64 = 0.5;
 #[derive(JSTraceable, MallocSizeOf)]
 enum SrcObject {
     MediaStream(Dom<MediaStream>),
+    MediaSource(Dom<MediaSource>),
     Blob(Dom<Blob>),
 }
 
-impl From<MediaStreamOrBlob> for SrcObject {
-    fn from(src_object: MediaStreamOrBlob) -> SrcObject {
+impl From<MediaStreamOrMediaSourceOrBlob> for SrcObject {
+    fn from(src_object: MediaStreamOrMediaSourceOrBlob) -> SrcObject {
         match src_object {
-            MediaStreamOrBlob::Blob(blob) => SrcObject::Blob(Dom::from_ref(&*blob)),
-            MediaStreamOrBlob::MediaStream(stream) => {
+            MediaStreamOrMediaSourceOrBlob::Blob(blob) => SrcObject::Blob(Dom::from_ref(&*blob)),
+            MediaStreamOrMediaSourceOrBlob::MediaSource(ms) => {
+                SrcObject::MediaSource(Dom::from_ref(&*ms))
+            },
+            MediaStreamOrMediaSourceOrBlob::MediaStream(stream) => {
                 SrcObject::MediaStream(Dom::from_ref(&*stream))
             },
         }
@@ -188,6 +193,11 @@ pub(crate) struct HTMLMediaElement {
     ready_state: Cell<ReadyState>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
     src_object: DomRefCell<Option<SrcObject>>,
+    /// Attached W3C MSE `MediaSource` (via `srcObject` or `URL.createObjectURL(ms)`).
+    attached_media_source: MutNullableDom<MediaSource>,
+    /// Synchronously captured `MediaSource` when `src` is assigned a `blob:` MSE URL before
+    /// `URL.revokeObjectURL` can run on the very next statement.
+    pending_media_source: MutNullableDom<MediaSource>,
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
     #[no_trace]
     current_src: AtomicRefCell<String>,
@@ -411,6 +421,8 @@ impl HTMLMediaElement {
             network_state: Cell::new(NetworkState::Empty),
             ready_state: Cell::new(ReadyState::HaveNothing),
             src_object: Default::default(),
+            attached_media_source: Default::default(),
+            pending_media_source: Default::default(),
             current_src: Default::default(),
             generation_id: Cell::new(0),
             fired_loadeddata_event: Cell::new(false),
@@ -482,8 +494,9 @@ impl HTMLMediaElement {
             .borrow()
             .as_ref()
             .is_some_and(|player| !player.lock().unwrap().paused());
+        let potentially_playing = self.is_potentially_playing();
 
-        if self.is_potentially_playing() && !is_playing {
+        if potentially_playing && !is_playing {
             if let Some(ref player) = *self.player.borrow() {
                 let player = player.lock().unwrap();
 
@@ -497,7 +510,8 @@ impl HTMLMediaElement {
                     error!("Could not play media: {error:?}");
                 }
             }
-        } else if is_playing &&
+        } else if !potentially_playing &&
+            is_playing &&
             let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().pause()
         {
@@ -533,6 +547,10 @@ impl HTMLMediaElement {
             return true;
         }
 
+        if self.attached_media_source.get().is_some() {
+            return true;
+        }
+
         false
     }
 
@@ -553,7 +571,41 @@ impl HTMLMediaElement {
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
+        if let Some(ms) = self.attached_media_source.take() {
+            ms.detach();
+        }
+        self.pending_media_source.set(None);
         self.reset_media_player(no_gc);
+    }
+
+    /// Pushes a `VMSE\x00\x01` in-band binary MSE command directly to the active media player.
+    pub(crate) fn push_mse_packet(&self, pkt: Vec<u8>) {
+        if let Some(ref player) = *self.player.borrow()
+            && let Err(e) = player.lock().unwrap().push_data(pkt)
+        {
+            warn!("Could not push MSE packet to player: {e:?}");
+        }
+    }
+
+    /// Synchronizes an explicit or segment-extended `MediaSource.duration` to this media element.
+    pub(crate) fn update_mse_duration(&self, dur: f64) {
+        if self.duration.get().to_bits() == dur.to_bits() {
+            return;
+        }
+        self.duration.set(dur);
+        self.queue_media_element_task_to_fire_event(atom!("durationchange"));
+    }
+
+    fn attach_media_source(&self, cx: &JSContext, ms: &MediaSource) {
+        if let Some(prev) = self.attached_media_source.take() {
+            prev.detach();
+        }
+        if !ms.attach_to_media_element(self) {
+            self.resource_selection_algorithm_failure_steps(cx);
+            return;
+        }
+        self.attached_media_source.set(Some(ms));
+        self.update_keep_alive();
     }
 
     /// Marks that element as delaying the load event or not.
@@ -1639,6 +1691,18 @@ impl HTMLMediaElement {
         // Step 5. Run the appropriate steps from the following list:
         match resource {
             Resource::Url(url) => {
+                // Check whether this URL resolves to an in-process W3C MSE `MediaSource`
+                // (`URL.createObjectURL(mediaSource)`).
+                if let Some(ms) = self
+                    .pending_media_source
+                    .take()
+                    .or_else(|| self.global().lookup_media_source_url(url.as_str()))
+                {
+                    *self.resource_url.borrow_mut() = Some(url);
+                    self.attach_media_source(cx, &ms);
+                    return;
+                }
+
                 // Step 5.remote.1. Optionally, run the following substeps. This is the expected
                 // behavior if the user agent intends to not attempt to fetch the resource until the
                 // user requests it explicitly (e.g. as a way to implement the preload attribute's
@@ -1689,10 +1753,17 @@ impl HTMLMediaElement {
                 if let Some(ref src_object) = *self.src_object.borrow() {
                     match src_object {
                         SrcObject::Blob(blob) => {
-                            let blob_url = URL::CreateObjectURL(&self.global(), blob);
+                            let blob_url = URL::CreateObjectURL(
+                                &self.global(),
+                                BlobOrMediaSource::Blob(DomRoot::from_ref(blob)),
+                            );
                             *self.blob_url.borrow_mut() =
                                 Some(ServoUrl::parse(&blob_url.str()).expect("infallible"));
                             self.fetch_request(cx, None, None);
+                        },
+                        SrcObject::MediaSource(ms) => {
+                            let ms_root = DomRoot::from_ref(&**ms);
+                            self.attach_media_source(cx, &ms_root);
                         },
                         SrcObject::MediaStream(stream) => {
                             let tracks = &*stream.get_tracks();
@@ -1866,8 +1937,11 @@ impl HTMLMediaElement {
                 current_fetch_context.cancel(CancelReason::Abort);
             }
 
-            // TODO Step 7.3. If the media element's assigned media provider object is a MediaSource
+            // Step 7.3. If the media element's assigned media provider object is a MediaSource
             // object, then detach it.
+            if let Some(ms) = self.attached_media_source.take() {
+                ms.detach();
+            }
 
             // Step 7.4. Forget the media element's media-resource-specific tracks.
             self.AudioTracks(cx).clear();
@@ -2218,6 +2292,8 @@ impl HTMLMediaElement {
         // Step 17. Queue a media element task given the media element to fire an event named seeked
         // at the element.
         self.queue_media_element_task_to_fire_event(atom!("seeked"));
+
+        self.update_media_state();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -2707,11 +2783,16 @@ impl HTMLMediaElement {
         // in principle infinite), update the duration attribute to the value positive Infinity.
         // Note: The user agent will queue a media element task given the media element to fire an
         // event named durationchange at the element at this point.
-        self.duration.set(
+        let new_dur = if let Some(ms) = self.attached_media_source.get()
+            && ms.duration_value().is_finite()
+        {
+            ms.duration_value()
+        } else {
             metadata
                 .duration
-                .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
-        );
+                .map_or(f64::INFINITY, |duration| duration.as_secs_f64())
+        };
+        self.duration.set(new_dur);
         self.queue_media_element_task_to_fire_event(atom!("durationchange"));
 
         // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
@@ -2834,6 +2915,10 @@ impl HTMLMediaElement {
                 // damaged to force a repaint with the new frame contents.
                 self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
             }
+            // Hardware-paced video frames are already presentation-timed to sub-ms PTS: trigger
+            // `update_the_rendering` on this event-loop tick when due (`>= 10 ms` since last
+            // opportunity) instead of stalling behind the timer OR double-firing 60 Hz rAF!
+            with_script_thread(|st| st.set_needs_rendering_update_if_due());
         }
     }
 
@@ -2975,6 +3060,9 @@ impl HTMLMediaElement {
     }
 
     fn seekable(&self) -> TimeRangesContainer {
+        if let Some(ms) = self.attached_media_source.get() {
+            return ms.seekable_ranges();
+        }
         let mut seekable = TimeRangesContainer::default();
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().seekable();
@@ -3359,19 +3447,24 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
-    fn GetSrcObject(&self) -> Option<MediaStreamOrBlob> {
+    fn GetSrcObject(&self) -> Option<MediaStreamOrMediaSourceOrBlob> {
         (*self.src_object.borrow())
             .as_ref()
             .map(|src_object| match src_object {
-                SrcObject::Blob(blob) => MediaStreamOrBlob::Blob(DomRoot::from_ref(blob)),
+                SrcObject::Blob(blob) => {
+                    MediaStreamOrMediaSourceOrBlob::Blob(DomRoot::from_ref(blob))
+                },
+                SrcObject::MediaSource(ms) => {
+                    MediaStreamOrMediaSourceOrBlob::MediaSource(DomRoot::from_ref(ms))
+                },
                 SrcObject::MediaStream(stream) => {
-                    MediaStreamOrBlob::MediaStream(DomRoot::from_ref(stream))
+                    MediaStreamOrMediaSourceOrBlob::MediaStream(DomRoot::from_ref(stream))
                 },
             })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
-    fn SetSrcObject(&self, cx: &mut JSContext, value: Option<MediaStreamOrBlob>) {
+    fn SetSrcObject(&self, cx: &mut JSContext, value: Option<MediaStreamOrMediaSourceOrBlob>) {
         *self.src_object.borrow_mut() = value.map(|value| value.into());
         self.media_element_load_algorithm(cx);
     }
@@ -3594,6 +3687,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-buffered>
     fn Buffered(&self, cx: &mut JSContext) -> DomRoot<TimeRanges> {
+        if let Some(ms) = self.attached_media_source.get() {
+            return TimeRanges::new(cx, self.global().as_window(), ms.buffered_ranges());
+        }
         let mut buffered = TimeRangesContainer::default();
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().buffered();
@@ -3729,6 +3825,14 @@ impl VirtualMethods for HTMLMediaElement {
                 // the media element's media element load algorithm (Removing the src attribute does
                 // not do this, even if there are source elements present).
                 if !mutation.is_removal() {
+                    if let Some(new_val) = mutation.new_value(attr) {
+                        let s = new_val.to_string();
+                        if let Some(ms) = self.global().lookup_media_source_url(&s) {
+                            self.pending_media_source.set(Some(&ms));
+                        } else {
+                            self.pending_media_source.set(None);
+                        }
+                    }
                     self.media_element_load_algorithm(cx);
                 }
             },

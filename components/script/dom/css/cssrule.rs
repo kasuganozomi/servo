@@ -153,7 +153,13 @@ impl CSSRule {
                 s,
             )),
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            StyleCssRule::Container(s) => DomRoot::upcast(CSSSupportsRule::new_container(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
                 cx,
@@ -265,7 +271,11 @@ impl CSSRule {
                 }
             },
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            StyleCssRule::Container(s) => {
+                if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+                    rule.update_container_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => {
                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {

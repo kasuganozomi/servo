@@ -46,6 +46,7 @@ impl Attr {
         prefix: Option<Prefix>,
         owner: Option<&Element>,
     ) -> Attr {
+        let prefix = prefix.filter(|p| !p.is_empty());
         Attr {
             node_: Node::new_inherited(document),
             identifier: AttrIdentifier {
@@ -214,8 +215,8 @@ impl Attr {
     }
 
     pub(crate) fn qualified_name(&self) -> DOMString {
-        match self.prefix() {
-            Some(ref prefix) => DOMString::from(format!("{}:{}", prefix, &**self.local_name())),
+        match self.prefix().filter(|p| !p.is_empty()) {
+            Some(prefix) => DOMString::from(format!("{}:{}", prefix, &**self.local_name())),
             None => TracedDOMString::from(self.local_name().clone()).root(),
         }
     }

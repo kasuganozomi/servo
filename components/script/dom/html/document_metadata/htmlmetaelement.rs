@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use content_security_policy::{Policy, PolicyDisposition, PolicySource};
 use dom_struct::dom_struct;
-use embedder_traits::Theme;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -163,10 +162,11 @@ impl HTMLMetaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#meta-color-scheme>
     fn obtain_page_supported_color_schemes(&self, cx: &mut JSContext) {
+        use style::values::specified::color::ColorSchemeFlags;
         let doc = self.owner_document();
         // Step 1. Let candidate elements be the list of all meta elements
         // that meet the following criteria, in tree order:
-        let new_theme = doc
+        let parsed_bits = doc
             .upcast::<Node>()
             // Do not traverse shadow trees for optimization, which also implies:
             // > the element is in a document tree;
@@ -184,24 +184,28 @@ impl HTMLMetaElement {
                         element.get_name().is_color_scheme()
                     })
             })
-            // Step 2. For each element in candidate elements:
+            // Step 2. Parse W3C CSS `color-scheme` keywords (`normal`, `light`, `dark`, `light dark`, `only light`, ...).
             .find_map(|content| {
-                // Step 2.1. Let parsed be the result of parsing a list of
-                // component values given the value of element's content attribute.
-                // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
-                // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
+                let mut bits = ColorSchemeFlags::empty();
+                let mut any = false;
+                for tok in content.split_ascii_whitespace() {
+                    if tok.eq_ignore_ascii_case("normal") {
+                        return Some(0u8);
+                    } else if tok.eq_ignore_ascii_case("light") {
+                        bits.insert(ColorSchemeFlags::LIGHT);
+                        any = true;
+                    } else if tok.eq_ignore_ascii_case("dark") {
+                        bits.insert(ColorSchemeFlags::DARK);
+                        any = true;
+                    } else if tok.eq_ignore_ascii_case("only") {
+                        bits.insert(ColorSchemeFlags::ONLY);
+                    }
                 }
-            });
+                any.then(|| bits.bits())
+            })
+            .unwrap_or(0u8);
 
-        doc.set_theme(new_theme);
+        doc.set_meta_color_scheme(cx.no_gc(), parsed_bits);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-security-policy>

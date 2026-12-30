@@ -637,6 +637,31 @@ impl ScriptThread {
         self.needs_rendering_update.store(true, Ordering::Relaxed);
     }
 
+    /// Returns `true` when at least one active document has running CSS animations or active
+    /// `requestAnimationFrame` callbacks (already driven at exact display Hz by `DCompRefreshDriver`).
+    fn has_running_animations(&self) -> bool {
+        self.documents.borrow().iter().any(|(_, document)| {
+            document.is_fully_active()
+                && !document.window().throttled()
+                && (document.animation_manager().running_animation_count() != 0
+                    || document.has_active_request_animation_frame_callbacks())
+        })
+    }
+
+    /// Requests an immediate rendering update for hardware-paced `<video>` frames when no
+    /// hardware-vsync animation loop is already ticking at display Hz (`!has_running_animations()`)
+    /// and `>= 10 ms` have elapsed since the previous render opportunity.
+    pub(crate) fn set_needs_rendering_update_if_due(&self) {
+        if !self.has_running_animations()
+            && self
+                .last_render_opportunity_time
+                .get()
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(10))
+        {
+            self.needs_rendering_update.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url>
     pub(crate) fn can_navigate_to_javascript_url(
         cx: &mut JSContext,
@@ -1336,14 +1361,13 @@ impl ScriptThread {
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
         let animation_delay = if running_animations && !needs_rendering_update {
-            // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
-            // so it isn't a problem to slow down rAF callback calls. In addition, this allows
-            // renderer-based ticks to arrive first.
+            // Safety fallback when backgrounded/headless; active foreground WebViews are ticked
+            // directly at hardware display Hz by `DCompRefreshDriver` via `Painter::perform_updates`.
             Duration::from_millis(30)
         } else {
-            // 20 milliseconds (50 FPS) is used here in order to allow any renderer-based
-            // animation ticks to arrive first.
-            Duration::from_millis(20)
+            // Fast 8 ms coalescing window for rapid back-to-back DOM mutations (instead of 20 ms
+            // which quantizes to 31.25 ms / 32 FPS on Windows' default tick!).
+            Duration::from_millis(8)
         };
 
         let time_since_last_rendering_opportunity = self
@@ -1461,8 +1485,26 @@ impl ScriptThread {
                 .perform_a_dom_garbage_collection_checkpoint();
         }
 
-        let built_any_display_lists =
+        let mut built_any_display_lists =
             self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
+
+        // When a user interaction (click/hover/scroll/key) or DOM/video mutation dirtied rendering
+        // while no hardware-vsync animation loop is already ticking at display Hz, flush
+        // immediately once >= 8 ms have elapsed instead of sleeping behind Windows' 15.625 ms tick.
+        if !built_any_display_lists && !self.has_running_animations() {
+            let needs_now = self
+                .documents
+                .borrow()
+                .iter()
+                .any(|(_, document)| document.needs_rendering_update(cx.no_gc()));
+            let elapsed_ok = self
+                .last_render_opportunity_time
+                .get()
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(8));
+            if needs_now && elapsed_ok {
+                built_any_display_lists = self.update_the_rendering(cx);
+            }
+        }
 
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
@@ -4358,6 +4400,37 @@ impl ScriptThread {
         else {
             return;
         };
+
+        // Update `incomplete_load.load_data` per WHATWG Fetch `http-redirect-fetch` Steps 12–13
+        // before building the next `RequestBuilder` so multi-hop redirect chains (e.g. POST ->
+        // 302 -> 307/302 as used by Cloudflare Access / OAuth / SSO) never resurrect a stale
+        // `POST` method or closed `RequestBody` on subsequent hops.
+        if metadata.status.try_code().is_some_and(|code| {
+            ((code == http::StatusCode::MOVED_PERMANENTLY || code == http::StatusCode::FOUND) &&
+                incomplete_load.load_data.method == http::Method::POST) ||
+                (code == http::StatusCode::SEE_OTHER &&
+                    incomplete_load.load_data.method != http::Method::HEAD &&
+                    incomplete_load.load_data.method != http::Method::GET)
+        }) {
+            incomplete_load.load_data.method = http::Method::GET;
+            incomplete_load.load_data.data = None;
+            for name in [
+                http::header::CONTENT_ENCODING,
+                http::header::CONTENT_LANGUAGE,
+                http::header::CONTENT_LOCATION,
+                http::header::CONTENT_TYPE,
+            ] {
+                incomplete_load.load_data.headers.remove(name);
+            }
+        }
+        if let Some(Ok(ref loc)) = metadata.location_url {
+            if loc.origin() != metadata.final_url.origin() {
+                incomplete_load
+                    .load_data
+                    .headers
+                    .remove(http::header::AUTHORIZATION);
+            }
+        }
 
         // Update the `url_list` of the incomplete load to track all redirects. This will be reflected
         // in the new `RequestBuilder` as well.

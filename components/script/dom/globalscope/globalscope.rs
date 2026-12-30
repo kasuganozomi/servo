@@ -114,6 +114,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
+use crate::dom::media::mediasource::MediaSource;
 use crate::dom::globalscope::auto_close_worker::AutoCloseWorker;
 use crate::dom::globalscope::broadcastchannel::BroadcastChannel;
 use crate::dom::globalscope::listeners::{
@@ -184,6 +185,9 @@ pub(crate) struct GlobalScope {
 
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
+
+    /// Object URLs registered for W3C MSE `MediaSource` instances via `URL.createObjectURL`.
+    media_source_urls: DomRefCell<HashMapTracedValues<String, Dom<MediaSource>, FxBuildHasher>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -430,6 +434,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            media_source_urls: DomRefCell::new(HashMapTracedValues::new_fx()),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1559,6 +1564,26 @@ impl GlobalScope {
         };
 
         self.track_blob_info(blob_info, blob_id);
+    }
+
+    /// Registers a `blob:` URL backed by an in-process W3C MSE `MediaSource`.
+    pub(crate) fn register_media_source_url(&self, url: String, ms: &MediaSource) {
+        self.media_source_urls
+            .borrow_mut()
+            .insert(url, Dom::from_ref(ms));
+    }
+
+    /// Resolves a `blob:` URL to its registered `MediaSource`, if any.
+    pub(crate) fn lookup_media_source_url(&self, url: &str) -> Option<DomRoot<MediaSource>> {
+        self.media_source_urls
+            .borrow()
+            .get(url)
+            .map(|ms| DomRoot::from_ref(&**ms))
+    }
+
+    /// Revokes a `MediaSource` object URL, returning `true` if one was removed.
+    pub(crate) fn revoke_media_source_url(&self, url: &str) -> bool {
+        self.media_source_urls.borrow_mut().remove(url).is_some()
     }
 
     /// Clean-up any file or blob that is unreachable from script,

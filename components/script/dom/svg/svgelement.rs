@@ -21,6 +21,7 @@ use style_traits::ParsingMode;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
@@ -34,7 +35,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -116,6 +117,34 @@ impl VirtualMethods for SVGElement {
                 AttributeMutation::Removed => {
                     element.update_nonce_internal_slot(String::new(), cx.no_gc());
                 },
+            }
+        }
+        // Invalidate enclosing `<svg>` serialized data URL when any child SVG shape/use attribute mutates!
+        if !element.is::<SVGSVGElement>() {
+            let mut cur = self.upcast::<Node>().GetParentNode();
+            while let Some(node) = cur {
+                if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                    svg.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+                    break;
+                }
+                cur = node.GetParentNode();
+            }
+        }
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(super_type) = self.super_type() {
+            super_type.children_changed(cx, mutation);
+        }
+        // Invalidate enclosing `<svg>` when nested `<g>`/`<defs>` children (e.g. `<path>`) change!
+        if !self.as_element().is::<SVGSVGElement>() {
+            let mut cur = self.upcast::<Node>().GetParentNode();
+            while let Some(node) = cur {
+                if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                    svg.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+                    break;
+                }
+                cur = node.GetParentNode();
             }
         }
     }

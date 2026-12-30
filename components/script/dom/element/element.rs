@@ -1354,6 +1354,16 @@ impl<'dom> LayoutDom<'dom, Element> {
             ))));
         }
 
+        // W3C HTML §4.2.5.1 `<meta name="color-scheme">` applies as a presentational hint on `:root`.
+        if *self.namespace() == ns!(html) && *self.local_name() == local_name!("html") {
+            let cs_bits = document.unsafe_get().meta_color_scheme_bits();
+            if cs_bits != 0 {
+                let mut cs = style::values::specified::color::ColorScheme::normal();
+                cs.bits = style::values::specified::color::ColorSchemeFlags::from_bits_truncate(cs_bits);
+                push(PropertyDeclaration::ColorScheme(cs));
+            }
+        }
+
         let bgcolor = if let Some(this) = self.downcast::<HTMLBodyElement>() {
             this.get_background_color()
         } else if let Some(this) = self.downcast::<HTMLTableElement>() {
@@ -2457,7 +2467,8 @@ impl Element {
             return;
         }
 
-        let name = match qname.prefix {
+        let prefix = qname.prefix.filter(|p| !p.is_empty());
+        let name = match prefix {
             None => qname.local.clone(),
             Some(ref prefix) => {
                 let name = format!("{}:{}", &**prefix, &*qname.local);
@@ -2465,7 +2476,7 @@ impl Element {
             },
         };
         let value = self.parse_attribute(&qname.ns, &qname.local, value);
-        self.push_new_attribute(cx, qname.local, value, name, qname.ns, qname.prefix);
+        self.push_new_attribute(cx, qname.local, value, name, qname.ns, prefix);
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
@@ -5261,6 +5272,45 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 7. Return animation.
         animation
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
+    fn GetAnimations(
+        &self,
+        cx: &mut JSContext,
+        options: &crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions,
+    ) -> Vec<DomRoot<Animation>> {
+        let document = self.owner_document();
+        let window = self.owner_window();
+        let sets_arc = document.animation_manager().sets();
+        let sets = sets_arc.sets.read();
+        let mut out = Vec::new();
+        let mut collect_for_node = |node: &Node, out: &mut Vec<DomRoot<Animation>>| {
+            let opaque = node.to_opaque();
+            let key = style::animation::AnimationSetKey::new_for_non_pseudo(opaque);
+            if let Some(elem_set) = sets.get(&key) {
+                Animation::collect_element_set_animations(
+                    cx,
+                    &window,
+                    &document,
+                    &key,
+                    elem_set,
+                    node.downcast::<Element>(),
+                    out,
+                );
+            }
+        };
+        if options.subtree {
+            for node in self
+                .upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+            {
+                collect_for_node(&node, &mut out);
+            }
+        } else {
+            collect_for_node(self.upcast::<Node>(), &mut out);
+        }
+        out
     }
 }
 

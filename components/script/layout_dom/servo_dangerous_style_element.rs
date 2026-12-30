@@ -7,13 +7,16 @@
 
 use std::hash::Hash;
 use std::slice;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, RwLock};
 
+use app_units::Au;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Namespace, local_name, ns};
 use js::jsapi::JSObject;
 use layout_api::{DangerousStyleElement, LayoutDamage, LayoutNode};
+use rustc_hash::FxHashMap;
 use script_bindings::root::DomRoot;
 use selectors::Element as _;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
@@ -55,6 +58,44 @@ use crate::layout_dom::{
     DOMDescendantIterator, ServoDangerousStyleNode, ServoDangerousStyleShadowRoot,
     ServoLayoutDomTypeBundle, ServoLayoutElement, ServoLayoutNode,
 };
+
+static CONTAINER_SIZES: LazyLock<RwLock<FxHashMap<usize, (Option<Au>, Option<Au>)>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+static HAS_CONTAINER_SIZES: AtomicBool = AtomicBool::new(false);
+
+/// Updates measured CSS `@container` content-box dimensions (`inline-size` / `size`)
+/// recorded by `servo-layout` for active query containers, pruning any removed nodes.
+pub fn update_container_sizes(
+    updates: &[(usize, Option<Au>, Option<Au>)],
+    removals: &[usize],
+) {
+    if updates.is_empty() && removals.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = CONTAINER_SIZES.write() {
+        for &k in removals {
+            map.remove(&k);
+        }
+        for &(k, w, h) in updates {
+            map.insert(k, (w, h));
+        }
+        HAS_CONTAINER_SIZES.store(!map.is_empty(), Ordering::Release);
+    }
+}
+
+/// Removes all recorded CSS `@container` dimensions owned by a closing `LayoutThread`
+/// (guarantees zero cross-navigation / cross-tab memory retention).
+pub fn remove_container_sizes(keys: &[usize]) {
+    if keys.is_empty() || !HAS_CONTAINER_SIZES.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut map) = CONTAINER_SIZES.write() {
+        for &k in keys {
+            map.remove(&k);
+        }
+        HAS_CONTAINER_SIZES.store(!map.is_empty(), Ordering::Release);
+    }
+}
 
 /// A wrapper around [`LayoutDom<_, Element>`] to be used with `stylo` and `selectors`.
 ///
@@ -463,8 +504,20 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        if display.is_contents()
+            || display.is_none()
+            || !HAS_CONTAINER_SIZES.load(Ordering::Acquire)
+        {
+            return Size2D::new(None, None);
+        }
+        let key = self.as_node().opaque().0;
+        if let Ok(map) = CONTAINER_SIZES.read()
+            && let Some(&(w, h)) = map.get(&key)
+        {
+            return Size2D::new(w, h);
+        }
+        Size2D::new(None, None)
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

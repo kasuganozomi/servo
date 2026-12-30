@@ -179,6 +179,7 @@ use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -491,6 +492,7 @@ pub(crate) struct Document {
     scripts: MutNullableDom<HTMLCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
+    all: MutNullableDom<HTMLAllCollection>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
     /// Shared locks used for style attributes, author-origin stylesheets, and user and
@@ -807,6 +809,9 @@ pub(crate) struct Document {
     /// Theme specific for this document, set by a meta element
     #[no_trace]
     theme: Cell<Option<Theme>>,
+
+    /// W3C `<meta name="color-scheme">` flags (`ColorSchemeFlags` bits) applied as root presentational hint.
+    meta_color_scheme: Cell<u8>,
 
     /// A theme override provided by devtools.
     #[no_trace]
@@ -4430,6 +4435,7 @@ impl Document {
             scripts: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
+            all: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
@@ -4541,6 +4547,7 @@ impl Document {
             image_cache,
             history: Default::default(),
             theme: Default::default(),
+            meta_color_scheme: Cell::new(0),
             theme_override: Default::default(),
             default_language: Default::default(),
             window_detached: Default::default(),
@@ -5750,6 +5757,20 @@ impl Document {
         self.window.refresh_theme();
     }
 
+    pub(crate) fn set_meta_color_scheme(&self, no_gc: &NoGC, bits: u8) {
+        if self.meta_color_scheme.replace(bits) != bits {
+            if let Some(root) = self.GetDocumentElement() {
+                root.upcast::<Node>().set_flag(NodeFlags::HAS_RESOLVED_PRESENTATIONAL_HINTS, false);
+                root.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+            }
+            self.add_restyle_reason(RestyleReason::ThemeChanged);
+        }
+    }
+
+    pub(crate) fn meta_color_scheme_bits(&self) -> u8 {
+        self.meta_color_scheme.get()
+    }
+
     pub(crate) fn theme_override(&self) -> Option<Theme> {
         self.theme_override.get()
     }
@@ -6858,6 +6879,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         })
     }
 
+    /// <https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all>
+    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
+        self.all
+            .or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-applets>
     fn Applets(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.applets
@@ -7207,6 +7234,25 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             self.GetDocumentElement(),
             self.has_browsing_context,
         )
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<crate::dom::animation::Animation>> {
+        let sets_arc = self.animation_manager.sets();
+        let sets = sets_arc.sets.read();
+        let mut out = Vec::new();
+        for (key, elem_set) in sets.iter() {
+            crate::dom::animation::Animation::collect_element_set_animations(
+                cx,
+                &self.window,
+                self,
+                key,
+                elem_set,
+                None,
+                &mut out,
+            );
+        }
+        out
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement>

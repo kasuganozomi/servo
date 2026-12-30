@@ -67,7 +67,12 @@ impl TextInputWidget {
             updated |= character_data.set_text_run_selection(new_range, true);
         }
         if let Some(character_data) = shadow_tree.placeholder_character_data_if_exists() {
-            updated |= character_data.set_text_run_selection(new_range, true);
+            // Placeholder text is never user-selectable: collapse any active selection to a
+            // zero-width `0..0` caret so layout paints a crisp blinking insertion point without
+            // highlighting the placeholder string!
+            let placeholder_range = new_range
+                .map(|_| RangeAny::new(Some(Utf32CodeUnits(0)), Some(Utf32CodeUnits(0))));
+            updated |= character_data.set_text_run_selection(placeholder_range, true);
         }
         updated
     }

@@ -87,31 +87,39 @@ impl TimeRangesContainer {
     }
 
     pub fn add(&mut self, start: f64, end: f64) -> Result<(), TimeRangesError> {
+        self.add_with_tolerance(start, end, 0.0)
+    }
+
+    /// Inserts `[start, end)` and merges with any existing range overlapping or within
+    /// `tolerance` seconds (required by W3C MSE §3.5.12 so adjacent fMP4/WebM segments with
+    /// sub-frame timescale rounding never fragment `SourceBuffer.buffered` into micro-holes).
+    pub fn add_with_tolerance(
+        &mut self,
+        start: f64,
+        end: f64,
+        tolerance: f64,
+    ) -> Result<(), TimeRangesError> {
         if start > end {
             return Err(TimeRangesError::EndOlderThanStart);
         }
 
         let mut new_range = TimeRange { start, end };
+        let tol = tolerance.max(0.0);
 
-        // For each present range check if we need to:
-        // - merge with the added range, in case we are overlapping or contiguous,
-        // - insert in place, we are completely, not overlapping and not contiguous
-        //   in between two ranges.
         let mut idx = 0;
         while idx < self.ranges.len() {
-            if new_range.is_overlapping(&self.ranges[idx]) ||
-                new_range.is_contiguous(&self.ranges[idx])
-            {
-                // The ranges are either overlapping or contiguous,
-                // we need to merge the new range with the existing one.
-                new_range.union(&self.ranges[idx]);
+            let existing = &self.ranges[idx];
+            let touches = if tol > 0.0 {
+                new_range.start <= existing.end + tol && existing.start <= new_range.end + tol
+            } else {
+                new_range.is_overlapping(existing) || new_range.is_contiguous(existing)
+            };
+            if touches {
+                new_range.union(existing);
                 self.ranges.remove(idx);
-            } else if new_range.is_before(&self.ranges[idx]) &&
+            } else if new_range.is_before(existing) &&
                 (idx == 0 || self.ranges[idx - 1].is_before(&new_range))
             {
-                // We are exactly after the current previous range and before the current
-                // range, while not overlapping with none of them.
-                // Or we are simply at the beginning.
                 self.ranges.insert(idx, new_range);
                 return Ok(());
             } else {
@@ -123,6 +131,72 @@ impl TimeRangesContainer {
         self.ranges.insert(idx, new_range);
 
         Ok(())
+    }
+
+    /// Removes all intervals intersecting `[start, end)` (used by W3C MSE `SourceBuffer.remove`).
+    pub fn remove(&mut self, start: f64, end: f64) {
+        if start >= end {
+            return;
+        }
+        let mut updated = Vec::with_capacity(self.ranges.len() + 1);
+        for r in &self.ranges {
+            if r.end <= start || r.start >= end {
+                updated.push(r.clone());
+            } else {
+                if r.start < start {
+                    updated.push(TimeRange {
+                        start: r.start,
+                        end: start,
+                    });
+                }
+                if r.end > end {
+                    updated.push(TimeRange {
+                        start: end,
+                        end: r.end,
+                    });
+                }
+            }
+        }
+        self.ranges = updated;
+    }
+
+    /// Intersects two normalized `TimeRangesContainer` sets (used by W3C MSE `HTMLMediaElement.buffered`).
+    pub fn intersect(&self, other: &TimeRangesContainer) -> TimeRangesContainer {
+        let mut out = TimeRangesContainer::default();
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let a = &self.ranges[i];
+            let b = &other.ranges[j];
+            let lo = a.start.max(b.start);
+            let hi = a.end.min(b.end);
+            if lo < hi {
+                let _ = out.add_with_tolerance(lo, hi, 0.125);
+            }
+            if a.end < b.end {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        out
+    }
+
+    pub fn max_end(&self) -> Option<f64> {
+        self.ranges.last().map(|r| r.end)
+    }
+
+    pub fn min_start(&self) -> Option<f64> {
+        self.ranges.first().map(|r| r.start)
+    }
+
+    /// Extends the final range's end to `new_end` if `new_end` is greater (W3C MSE ended-state buffered rule).
+    pub fn extend_last_end(&mut self, new_end: f64) {
+        if let Some(last) = self.ranges.last_mut()
+            && new_end > last.end
+        {
+            last.end = new_end;
+        }
     }
 }
 
