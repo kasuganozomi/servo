@@ -412,6 +412,25 @@ fn gradient_items_to_color_stops(
         .collect()
 }
 
+/// Hard ceiling on WebRender gradient stops so `2 + gpu_gradient_stops_blocks(n)`
+/// never exceeds `MAX_VERTEX_TEXTURE_WIDTH` (1024) inside `webrender::renderer::gpu_buffer`
+/// (`n = 512` => `2 + 1 + 512 + 134 = 649 <= 1024`, 4x WebRender's 128-pair resolution).
+const MAX_WR_GRADIENT_STOPS: usize = 512;
+
+fn cap_webrender_stops(stops: Vec<wr::GradientStop>) -> Vec<wr::GradientStop> {
+    if stops.len() <= MAX_WR_GRADIENT_STOPS {
+        return stops;
+    }
+    let last = stops.len() - 1;
+    let denom = MAX_WR_GRADIENT_STOPS - 1;
+    let mut out = Vec::with_capacity(MAX_WR_GRADIENT_STOPS);
+    for i in 0..MAX_WR_GRADIENT_STOPS {
+        let idx = (i * last) / denom;
+        out.push(stops[idx]);
+    }
+    out
+}
+
 fn create_webrender_stops(
     stops: &mut [ColorStop<AbsoluteColor, f32>],
     interpolation_method: &ColorInterpolationMethod,
@@ -419,16 +438,22 @@ fn create_webrender_stops(
 ) -> Vec<wr::GradientStop> {
     let stops = fixup_stops(stops);
     if interpolation_method.space != ColorSpace::Srgb {
-        return interpolate_gradient_stop_colors(&stops, interpolation_method, extend_mode);
+        return cap_webrender_stops(interpolate_gradient_stop_colors(
+            &stops,
+            interpolation_method,
+            extend_mode,
+        ));
     }
 
-    stops
-        .iter()
-        .map(|stop| wr::GradientStop {
-            color: super::rgba(stop.color),
-            offset: stop.position,
-        })
-        .collect()
+    cap_webrender_stops(
+        stops
+            .iter()
+            .map(|stop| wr::GradientStop {
+                color: super::rgba(stop.color),
+                offset: stop.position,
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -581,8 +606,12 @@ fn interpolate_gradient_stop_colors(
 
         if extra_stops == 0 {
             // Within the actual gradient range, figure out how many extra stops
-            // to use for this section of the gradient.
-            extra_stops = (end_position * FULL_RANGE_EXTRA_STOPS as f32).floor() as u32;
+            // to use for this section of the gradient (proportional to segment span,
+            // matching Gecko WrColorStopInterpolator, preventing multi-stop oklch
+            // gradients from exploding past WebRender MAX_VERTEX_TEXTURE_WIDTH=1024).
+            extra_stops =
+                ((end_position - start_position).max(0.0) * FULL_RANGE_EXTRA_STOPS as f32).floor()
+                    as u32;
             extra_stops = extra_stops.clamp(1, FULL_RANGE_EXTRA_STOPS as u32);
         }
 
